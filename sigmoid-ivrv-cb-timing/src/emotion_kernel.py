@@ -74,39 +74,47 @@ class EmotionKernel:
     
     def _get_implied_volatility(self, price_data: pl.DataFrame, 
                                iv_data: Optional[pl.DataFrame] = None) -> pl.Series:
-        """获取隐含波动率"""
+        """获取隐含波动率 - 使用真实数据或基于历史波动率估算"""
         
         if iv_data is not None and 'iv' in iv_data.columns:
             # 使用真实IV数据
             return iv_data.get_column('iv')
         else:
-            # 模拟IV数据（基于RV + 噪声）
+            # 基于历史波动率估算IV（不使用随机噪声）
             rv_30 = self._calculate_realized_volatility(price_data)
             
-            # 添加随机噪声模拟IV-RV差异
-            np.random.seed(42)  # 固定随机种子
-            noise = np.random.normal(0, 0.1, len(rv_30))
-            iv_30 = rv_30 * (1 + noise)
+            # 使用历史波动率的滚动均值作为IV的代理
+            # 这比随机噪声更合理，因为IV通常反映市场对未来波动率的预期
+            iv_30 = rv_30.rolling_mean(60)  # 使用60日滚动均值
+            
+            # 如果数据不足，使用当前RV作为IV
+            iv_30 = iv_30.fill_nan(rv_30)
             
             return iv_30.fill_nan(0)
     
     def _calculate_percentile_rank(self, series: pl.Series, window: int) -> pl.Series:
-        """计算滚动百分位排名"""
+        """计算滚动百分位排名 - 优化版本"""
         
-        ranks = []
-        
-        for i in range(len(series)):
-            start_idx = max(0, i - window + 1)
-            window_data = series[start_idx:i+1]
+        # 使用Polars的rolling_apply进行向量化计算
+        def calculate_percentile_rank(window_data: pl.Series) -> float:
+            if len(window_data) < 2:
+                return 0.5
             
-            if len(window_data) >= 2:
-                current_value = series[i]
-                rank = (window_data < current_value).sum() / len(window_data)
-                ranks.append(rank)
-            else:
-                ranks.append(0.5)
+            current_value = window_data[-1]
+            rank = (window_data < current_value).sum() / len(window_data)
+            return rank
         
-        return pl.Series("pct_rank", ranks)
+        # 使用rolling_apply进行向量化计算
+        ranks = series.rolling_apply(
+            calculate_percentile_rank,
+            window_size=window,
+            min_periods=2
+        )
+        
+        # 填充缺失值
+        ranks = ranks.fill_nan(0.5)
+        
+        return ranks
     
     def _calculate_volatility_change(self, rv_30: pl.Series) -> pl.Series:
         """计算波动率变化"""

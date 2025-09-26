@@ -159,8 +159,8 @@ class PositionExecutor:
         if risk_metrics['volatility_zscore'] > self.params.circuit_breaker_threshold:
             return True
         
-        # 回撤超过阈值
-        if risk_metrics['max_drawdown'] < -0.15:  # 15%回撤阈值
+        # 回撤超过阈值（使用参数化配置）
+        if risk_metrics['max_drawdown'] < self.params.circuit_breaker_drawdown_threshold:
             return True
         
         return False

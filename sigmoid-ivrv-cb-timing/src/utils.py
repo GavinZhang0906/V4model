@@ -46,6 +46,7 @@ class StrategyParams:
     max_daily_change: float = 0.10
     dead_zone_threshold: float = 0.02
     circuit_breaker_threshold: float = 2.5
+    circuit_breaker_drawdown_threshold: float = -0.15  # 最大回撤阈值
     lockdown_position: float = 0.1
     recovery_days: int = 5
     

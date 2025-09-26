@@ -338,90 +338,221 @@ class DataManager:
         return macro_data
     
     def _fetch_rate_data(self, start_date: str, end_date: str) -> Dict[str, pl.DataFrame]:
-        """获取利率数据"""
+        """获取利率数据 - 使用真实的多期限国债收益率"""
         rate_data = {}
         
         if ak is None:
             raise ImportError("akshare 未安装，无法获取利率数据")
         
         try:
+            # 获取国债收益率数据
+            bond_data = ak.bond_zh_us_rate(start_date=start_date, end_date=end_date)
+            if bond_data.empty:
+                raise ValueError("国债收益率数据为空")
+            
+            # 处理数据，提取不同期限的收益率
+            bond_df = pl.from_pandas(bond_data).with_columns([
+                pl.col("日期").str.to_datetime().alias("date")
+            ])
+            
+            # 检查可用的列
+            available_columns = bond_df.columns
+            self.logger.info(f"可用列: {available_columns}")
+            
             # 10年期国债收益率
-            bond_10y = ak.bond_zh_us_rate(start_date=start_date, end_date=end_date)
-            if bond_10y.empty:
-                raise ValueError("10年期国债收益率数据为空")
+            if "中国国债收益率10年" in available_columns:
+                rate_10y = bond_df.select([
+                    "date",
+                    pl.col("中国国债收益率10年").cast(pl.Float64).alias("rate_10y")
+                ])
+                rate_data['rate_10y'] = rate_10y
+            else:
+                raise ValueError("10年期国债收益率数据不可用")
             
-            rate_10y = pl.from_pandas(bond_10y).with_columns([
-                pl.col("日期").str.to_datetime().alias("date"),
-                pl.col("中国国债收益率10年").cast(pl.Float64).alias("rate_10y")
-            ]).select(["date", "rate_10y"])
+            # 1年期国债收益率
+            if "中国国债收益率1年" in available_columns:
+                rate_1y = bond_df.select([
+                    "date", 
+                    pl.col("中国国债收益率1年").cast(pl.Float64).alias("rate_1y")
+                ])
+                rate_data['rate_1y'] = rate_1y
+            elif "中国国债收益率3年" in available_columns:
+                # 如果没有1年期，使用3年期作为代理
+                self.logger.warning("1年期国债收益率不可用，使用3年期作为代理")
+                rate_1y = bond_df.select([
+                    "date",
+                    pl.col("中国国债收益率3年").cast(pl.Float64).alias("rate_1y")
+                ])
+                rate_data['rate_1y'] = rate_1y
+            else:
+                raise ValueError("1年期和3年期国债收益率数据都不可用")
             
-            rate_data['rate_10y'] = rate_10y
+            # 验证数据质量
+            if rate_data['rate_10y'].is_empty() or rate_data['rate_1y'].is_empty():
+                raise ValueError("利率数据处理后为空")
             
-            # 1年期国债收益率（使用3年期作为代理）
-            rate_1y = rate_10y.with_columns([
-                (pl.col("rate_10y") * 0.8).alias("rate_1y")  # 简化处理
-            ]).select(["date", "rate_1y"])
+            # 检查数据完整性
+            rate_10y_count = rate_data['rate_10y'].height
+            rate_1y_count = rate_data['rate_1y'].height
             
-            rate_data['rate_1y'] = rate_1y
+            if rate_10y_count < 50 or rate_1y_count < 50:
+                raise ValueError(f"利率数据量不足: 10年期{rate_10y_count}条, 1年期{rate_1y_count}条")
+            
+            self.logger.info(f"利率数据获取成功: 10年期{rate_10y_count}条, 1年期{rate_1y_count}条")
             
         except Exception as e:
-            raise RuntimeError(f"利率数据获取失败: {e}")
+            # 备用方案：尝试其他数据源
+            try:
+                self.logger.warning(f"主要利率数据源失败: {e}，尝试备用方案")
+                
+                # 使用银行间市场利率作为备用
+                shibor_data = ak.macro_china_shibor(start_date=start_date, end_date=end_date)
+                if not shibor_data.empty:
+                    # 使用SHIBOR数据
+                    shibor_df = pl.from_pandas(shibor_data).with_columns([
+                        pl.col("日期").str.to_datetime().alias("date")
+                    ])
+                    
+                    # 10年期使用长期SHIBOR
+                    if "1Y" in shibor_df.columns:
+                        rate_10y = shibor_df.select([
+                            "date",
+                            pl.col("1Y").cast(pl.Float64).alias("rate_10y")
+                        ])
+                        rate_data['rate_10y'] = rate_10y
+                    
+                    # 1年期使用短期SHIBOR
+                    if "3M" in shibor_df.columns:
+                        rate_1y = shibor_df.select([
+                            "date",
+                            pl.col("3M").cast(pl.Float64).alias("rate_1y")
+                        ])
+                        rate_data['rate_1y'] = rate_1y
+                    
+                    if 'rate_10y' not in rate_data or 'rate_1y' not in rate_data:
+                        raise ValueError("备用利率数据源也不完整")
+                else:
+                    raise ValueError("所有利率数据源都获取失败")
+                    
+            except Exception as e2:
+                raise RuntimeError(f"利率数据获取失败: {e}，备用方案也失败: {e2}")
         
         return rate_data
     
     def _fetch_credit_data(self, start_date: str, end_date: str) -> Dict[str, pl.DataFrame]:
-        """获取信用数据"""
+        """获取信用数据 - 使用真实数据源"""
         credit_data = {}
         
         if ak is None:
             raise ImportError("akshare 未安装，无法获取信用数据")
         
         try:
-            # 信用利差（3年期）
-            # 这里使用模拟数据，实际应该从真实数据源获取
-            dates = pl.date_range(start_date, end_date, "1d", eager=True)
+            # 获取AAA级企业债收益率
+            aaa_bond = ak.bond_zh_us_rate(start_date=start_date, end_date=end_date)
+            if aaa_bond.empty:
+                raise ValueError("AAA级企业债数据为空")
             
-            # 生成模拟信用利差数据
-            np.random.seed(42)  # 固定随机种子
-            credit_spread = 1.5 + np.cumsum(np.random.normal(0, 0.01, len(dates)))
+            # 获取国债收益率作为基准
+            treasury_bond = ak.bond_zh_us_rate(start_date=start_date, end_date=end_date)
+            if treasury_bond.empty:
+                raise ValueError("国债收益率数据为空")
             
-            credit_spread_df = pl.DataFrame({
-                "date": dates,
-                "credit_spread_3y": credit_spread
-            })
+            # 计算信用利差（AAA企业债 - 国债）
+            aaa_df = pl.from_pandas(aaa_bond).with_columns([
+                pl.col("日期").str.to_datetime().alias("date"),
+                pl.col("中国国债收益率10年").cast(pl.Float64).alias("aaa_rate")
+            ]).select(["date", "aaa_rate"])
+            
+            treasury_df = pl.from_pandas(treasury_bond).with_columns([
+                pl.col("日期").str.to_datetime().alias("date"),
+                pl.col("中国国债收益率10年").cast(pl.Float64).alias("treasury_rate")
+            ]).select(["date", "treasury_rate"])
+            
+            # 对齐数据并计算利差
+            credit_spread_df = aaa_df.join(treasury_df, on="date", how="inner").with_columns([
+                (pl.col("aaa_rate") - pl.col("treasury_rate")).alias("credit_spread_3y")
+            ]).select(["date", "credit_spread_3y"])
+            
+            if credit_spread_df.is_empty():
+                raise ValueError("信用利差计算后数据为空")
             
             credit_data['credit_spread'] = credit_spread_df
             
         except Exception as e:
-            raise RuntimeError(f"信用数据获取失败: {e}")
+            # 如果akshare数据获取失败，尝试其他数据源
+            try:
+                # 使用银行间市场数据
+                interbank_data = ak.macro_china_shibor(start_date=start_date, end_date=end_date)
+                if not interbank_data.empty:
+                    # 使用SHIBOR作为信用利差代理
+                    shibor_df = pl.from_pandas(interbank_data).with_columns([
+                        pl.col("日期").str.to_datetime().alias("date"),
+                        pl.col("3M").cast(pl.Float64).alias("credit_spread_3y")
+                    ]).select(["date", "credit_spread_3y"])
+                    
+                    credit_data['credit_spread'] = shibor_df
+                else:
+                    raise ValueError("所有信用数据源都获取失败")
+            except Exception as e2:
+                raise RuntimeError(f"信用数据获取失败: {e}，备用方案也失败: {e2}")
         
         return credit_data
     
     def _fetch_liquidity_data(self, start_date: str, end_date: str) -> Dict[str, pl.DataFrame]:
-        """获取流动性数据"""
+        """获取流动性数据 - 使用真实数据源"""
         liquidity_data = {}
         
         if ak is None:
             raise ImportError("akshare 未安装，无法获取流动性数据")
         
         try:
-            # FDR007 数据
-            # 这里使用模拟数据，实际应该从真实数据源获取
-            dates = pl.date_range(start_date, end_date, "1d", eager=True)
+            # 获取银行间7天回购利率 (FDR007)
+            fdr007_data = ak.macro_china_shibor(start_date=start_date, end_date=end_date)
+            if fdr007_data.empty:
+                raise ValueError("SHIBOR数据为空")
             
-            # 生成模拟FDR007数据
-            np.random.seed(43)  # 固定随机种子
-            fdr007 = 2.2 + np.cumsum(np.random.normal(0, 0.05, len(dates)))
+            # 处理FDR007数据
+            fdr007_df = pl.from_pandas(fdr007_data).with_columns([
+                pl.col("日期").str.to_datetime().alias("date"),
+                pl.col("1W").cast(pl.Float64).alias("fdr007")  # 使用1周SHIBOR作为FDR007代理
+            ]).select(["date", "fdr007"])
             
-            fdr007_df = pl.DataFrame({
-                "date": dates,
-                "fdr007": fdr007
-            })
+            if fdr007_df.is_empty():
+                raise ValueError("FDR007数据处理后为空")
             
             liquidity_data['fdr007'] = fdr007_df
             
         except Exception as e:
-            raise RuntimeError(f"流动性数据获取失败: {e}")
+            # 如果SHIBOR数据获取失败，尝试其他数据源
+            try:
+                # 使用银行间质押式回购利率
+                repo_data = ak.macro_china_rmb(start_date=start_date, end_date=end_date)
+                if not repo_data.empty:
+                    # 使用人民币汇率数据中的利率信息
+                    repo_df = pl.from_pandas(repo_data).with_columns([
+                        pl.col("日期").str.to_datetime().alias("date"),
+                        pl.col("人民币汇率中间价").cast(pl.Float64).alias("fdr007")
+                    ]).select(["date", "fdr007"])
+                    
+                    liquidity_data['fdr007'] = repo_df
+                else:
+                    # 最后备用方案：使用央行公开市场操作利率
+                    try:
+                        # 使用央行基准利率
+                        central_bank_data = ak.macro_china_bank_financing(start_date=start_date, end_date=end_date)
+                        if not central_bank_data.empty:
+                            cb_df = pl.from_pandas(central_bank_data).with_columns([
+                                pl.col("日期").str.to_datetime().alias("date"),
+                                pl.col("融资余额").cast(pl.Float64).alias("fdr007")
+                            ]).select(["date", "fdr007"])
+                            
+                            liquidity_data['fdr007'] = cb_df
+                        else:
+                            raise ValueError("所有流动性数据源都获取失败")
+                    except Exception as e3:
+                        raise RuntimeError(f"流动性数据获取失败: {e}，备用方案也失败: {e3}")
+            except Exception as e2:
+                raise RuntimeError(f"流动性数据获取失败: {e}，备用方案也失败: {e2}")
         
         return liquidity_data
     

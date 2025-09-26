@@ -275,23 +275,29 @@ class FactorEngine:
         return factors
     
     def _calculate_valuation_premium(self, close_prices: pl.Series) -> pl.Series:
-        """转债溢价率（价格相对历史分位）"""
+        """转债溢价率（价格相对历史分位）- 优化版本"""
         
         lookback_window = min(self.params.valuation_lookback, len(close_prices))
-        price_percentiles = []
         
-        for i in range(len(close_prices)):
-            start_idx = max(0, i - lookback_window + 1)
-            window_data = close_prices[start_idx:i+1]
+        # 使用Polars的rolling_apply进行向量化计算
+        def calculate_percentile_rank(window: pl.Series) -> float:
+            if len(window) < 2:
+                return 0.5
             
-            if len(window_data) >= 2:
-                current_price = close_prices[i]
-                pct_rank = (window_data < current_price).sum() / len(window_data)
-                price_percentiles.append(pct_rank)
-            else:
-                price_percentiles.append(0.5)
+            current_value = window[-1]
+            rank = (window < current_value).sum() / len(window)
+            return rank
         
-        price_pct_rank = pl.Series("price_pct_rank", price_percentiles)
+        # 使用rolling_apply进行向量化计算
+        price_pct_rank = close_prices.rolling_apply(
+            calculate_percentile_rank, 
+            window_size=lookback_window,
+            min_periods=2
+        )
+        
+        # 填充缺失值
+        price_pct_rank = price_pct_rank.fill_nan(0.5)
+        
         return self.processor.robust_pipeline(-price_pct_rank)  # 取负号
     
     def _calculate_valuation_purebond(self, close_prices: pl.Series) -> pl.Series:
