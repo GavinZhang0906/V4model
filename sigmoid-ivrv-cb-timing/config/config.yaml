@@ -1,0 +1,146 @@
+# Sigmoid-IVRV 可转债战术择时策略配置文件
+
+# 数据配置
+data:
+  start_date: "2017-01-01"
+  end_date: "2025-09-25"
+  symbols:
+    cb_index: "000832"      # 中证转债指数
+    cb_etf: "511380"        # 可转债ETF（备选）
+  sources:
+    use_akshare: true
+    use_yfinance: false     # 备用数据源
+    cache_data: true        # 是否缓存数据
+    cache_dir: "data/cache"
+
+# 数据预处理参数
+preprocess:
+  hampel_window: 21
+  hampel_sigma: 3
+  winsor_lower: 0.025
+  winsor_upper: 0.975
+  zscore_window: 300
+
+# 因子计算参数
+factors:
+  # 股性因子
+  trend_window: 20
+  trend_halflife: 10
+  breadth_window: 20
+  vol_window: 20
+  
+  # 利率因子
+  rate_momentum_window: 20
+  
+  # 估值因子
+  valuation_lookback: 252
+  purebond_window: 120
+
+# IV-RV 情绪核参数
+emotion_kernel:
+  iv_rv_rolling: 252
+  spike_penalty_alpha: 0.3
+  risk_aversion_beta: 0.8
+  emotion_smooth_window: 10
+
+# Sigmoid 映射参数
+mapping:
+  sigmoid_slope: 2.0
+
+# 执行与风险控制
+execution:
+  position_smooth_alpha: 0.6
+  max_daily_change: 0.10
+  dead_zone_threshold: 0.02
+  circuit_breaker_threshold: 2.5
+  lockdown_position: 0.10
+  recovery_days: 5
+
+# 交易成本
+cost:
+  cost_bps: 2.0
+
+# 分层权重配置
+weights:
+  # 第一层：主因子权重
+  main:
+    equity: 0.30
+    rate: 0.25
+    credit: 0.20
+    valuation: 0.15
+    fund_flow: 0.10
+  
+  # 第二层：子因子权重
+  equity:
+    equity_trend: 0.50
+    equity_breadth: 0.30
+    equity_vol_supp: 0.20
+  
+  rate:
+    rate_slope: 0.50
+    rate_momentum: 0.35
+    rate_volatility: 0.15
+  
+  credit:
+    credit_spread: 0.50
+    credit_lvh: 0.25
+    credit_liquidity: 0.25
+  
+  valuation:
+    valuation_premium: 0.60
+    valuation_purebond: 0.40
+  
+  fund_flow:
+    fund_flow_obv: 0.60
+    fund_flow_divergence: 0.40
+
+# 优化配置
+optuna:
+  objective: "risk_adjusted_return"  # sharpe, sortino, calmar, risk_adjusted_return, multi_objective
+  n_trials: 100
+  timeout: 3600
+  n_jobs: 4
+  sampler: "tpe"  # tpe, cmaes, random
+  pruner: "hyperband"  # hyperband, median, none
+  use_pruning: true
+  
+  # Walk-Forward 配置
+  enable_walk_forward: true
+  train_window_days: 730    # 2年训练窗口
+  test_window_days: 180     # 6个月测试窗口
+  refit_frequency_days: 90  # 3个月重新优化
+  
+  # 多目标权重
+  multi_obj_weights:
+    sharpe: 1.0
+    max_drawdown: -2.0
+    turnover: -0.5
+    stability: 0.3
+  
+  # 稳健性检验
+  param_sensitivity_test: true
+  perturbation_ratio: 0.1
+  monte_carlo_runs: 100
+
+# 回测配置
+backtest:
+  benchmark: "000832"  # 基准指数
+  initial_capital: 1000000
+  rebalance_freq: "D"  # 日频调仓
+  transaction_cost: 0.0002  # 2bps
+
+# 输出配置
+output:
+  results_dir: "results"
+  save_plots: true
+  save_data: true
+  plot_format: "png"  # png, html, pdf
+  include_html_report: true
+
+# 日志配置
+logging:
+  level: "INFO"
+  format: "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+  file: "logs/strategy.log"
+  max_size: "10MB"
+  backup_count: 5
